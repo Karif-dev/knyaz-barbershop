@@ -1,12 +1,7 @@
 name: Python smoke tests
+# Railway runs the same tests on every Docker build.
+# Keep this available on demand while the hosted runner cannot start.
 on:
-  push:
-    paths:
-      - '**.py'
-      - 'requirements.txt'
-      - 'Dockerfile'
-      - '.github/workflows/ci.yml'
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
