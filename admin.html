@@ -516,7 +516,8 @@ const SVC_LABELS = {
 async function init(){
   try{
     const r=await fetch('/admin/api/config');
-    if(r.status===401){location.href='/admin/login';return}
+    if(r.status===401||r.redirected){location.href='/admin/login';return}
+    if(!r.ok){const d=await r.json();toast(d.error||'Ошибка загрузки конфига','err');return}
     cfg=await r.json();
     renderGallery();renderTeam();renderServices();renderPrices();
   }catch(e){toast('Ошибка загрузки конфига','err')}
@@ -718,7 +719,8 @@ async function syncYclients(){
     const d=await r.json();
     if(d.ok){
       cfg.services_prices={last_sync:new Date().toLocaleString('ru'),services:d.services};
-      renderPrices();toast('Загружено '+d.count+' услуг','ok');
+      renderPrices();
+      toast(d.publish_pending?'Цены получены, но GitHub не принял изменения':'Загружено '+d.count+' услуг',d.publish_pending?'err':'ok');
     }else{
       toast(d.error||'Не удалось получить данные','err');
       document.getElementById('sync-ts').textContent='Ошибка синхронизации';
@@ -741,7 +743,7 @@ async function publishAll(){
     });
     const d=await r.json();
     if(d.ok){
-      toast(d.pushed?'✓ На GitHub. Обновится через ~2 мин.':'✓ Сохранено (GitHub не настроен)','ok');
+      toast('✓ На GitHub. Обновится после развёртывания.','ok');
     }else toast(d.error||'Ошибка сохранения','err');
   }catch{toast('Ошибка сети','err')}
   btn.classList.remove('busy');btn.innerHTML=ORIG;
@@ -768,11 +770,11 @@ async function syncYandexReviews(){
       if(data.review_count!=null)parts.push('отзывов: '+data.review_count);
       if(data.rating_count!=null)parts.push('оценок: '+data.rating_count);
       if(data.texts_used!=null)parts.push('подходящих карточек: '+data.texts_used);
-      if(data.changed&&!data.pushed)parts.push('ВНИМАНИЕ: отправка на GitHub не удалась');
+      if(data.publish_pending)parts.push('ВНИМАНИЕ: отправка на GitHub не удалась');
       status.textContent='Проверка завершена. '+(parts.join(' · ')||'Новых данных нет.')+
         (data.pushed?' · изменения опубликованы в GitHub.':'');
-      toast(data.changed&&!data.pushed?'Не удалось опубликовать обновление':'Проверка Яндекс Карт завершена',
-        data.changed&&!data.pushed?'err':'ok');
+      toast(data.publish_pending?'Не удалось опубликовать обновление':'Проверка Яндекс Карт завершена',
+        data.publish_pending?'err':'ok');
     }
   }catch(e){
     status.textContent='Ошибка соединения при запросе к серверу.';

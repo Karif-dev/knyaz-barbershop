@@ -11,6 +11,8 @@ import urllib.request
 import hmac
 import secrets
 import fcntl
+import tempfile
+from urllib.parse import quote
 from io import BytesIO
 
 from flask import Flask, send_from_directory, request, jsonify, session, redirect, url_for, abort
@@ -49,60 +51,71 @@ def load_config():
 def save_config(cfg):
     # Never publish admin credentials through config.json or GitHub.
     safe_cfg = {k: v for k, v in cfg.items() if k != "admin_password"}
-    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(safe_cfg, f, ensure_ascii=False, indent=2)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CONFIG_FILE), prefix=".config-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(safe_cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_FILE)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 def push_to_github(filepath, commit_msg=None):
-    """Push a single file to GitHub using http.client (proxy-safe)."""
-    token = os.environ.get('GITHUB_TOKEN', '')
-    repo  = os.environ.get('GITHUB_REPO', 'Karif-dev/knyaz-barbershop')
+    """Publish a file only after a successful GitHub read; never leak credentials."""
+    token = os.environ.get('GITHUB_TOKEN', '').strip()
+    repo = os.environ.get('GITHUB_REPO', 'Karif-dev/knyaz-barbershop')
     branch = os.environ.get('GITHUB_BRANCH', 'main')
-
     if not token:
-        log.warning("GITHUB_TOKEN not set — skipping GitHub push")
+        log.warning("GITHUB_TOKEN not set — GitHub publication unavailable")
         return False
-
     rel_path = os.path.relpath(filepath, BASE_DIR).replace(os.sep, '/')
-    if not commit_msg:
-        commit_msg = f"admin: update {rel_path}"
-
+    path = f"/repos/{repo}/contents/{quote(rel_path, safe='/')}"
+    headers = {"Authorization": f"Bearer {token}",
+               "User-Agent": "knyaz-push/2.0",
+               "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
     ctx = ssl.create_default_context()
 
-    # GET current SHA
-    try:
-        conn = http.client.HTTPSConnection("api.github.com", context=ctx)
-        conn.request("GET", f"/repos/{repo}/contents/{rel_path}",
-            headers={"Authorization": f"token {token}",
-                     "User-Agent": "knyaz-push/1.0",
-                     "Accept": "application/vnd.github.v3+json"})
-        resp = conn.getresponse()
-        data = json.loads(resp.read())
-        sha = data.get('sha')
-    except Exception as e:
-        log.warning("GitHub GET failed: %s", e)
-        sha = None
-
-    with open(filepath, 'rb') as f:
-        content_b64 = base64.b64encode(f.read()).decode()
-
-    payload = {"message": commit_msg, "content": content_b64, "branch": branch}
-    if sha:
-        payload["sha"] = sha
+    def call(method, target, body=None):
+        conn = http.client.HTTPSConnection("api.github.com", context=ctx, timeout=20)
+        try:
+            conn.request(method, target, body=body, headers={
+                **headers, "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
 
     try:
-        conn2 = http.client.HTTPSConnection("api.github.com", context=ctx)
-        conn2.request("PUT", f"/repos/{repo}/contents/{rel_path}",
-            body=json.dumps(payload).encode(),
-            headers={"Authorization": f"token {token}",
-                     "User-Agent": "knyaz-push/1.0",
-                     "Accept": "application/vnd.github.v3+json",
-                     "Content-Type": "application/json"})
-        status = conn2.getresponse().status
+        with open(filepath, "rb") as f:
+            content_b64 = base64.b64encode(f.read()).decode("ascii")
+        status, raw = call("GET", f"{path}?ref={quote(branch, safe='')}")
+        if status == 200:
+            data = json.loads(raw)
+            sha = data.get("sha")
+            if not sha:
+                log.warning("GitHub GET %s: no file SHA", rel_path)
+                return False
+            remote_content = "".join((data.get("content") or "").split())
+            if remote_content == content_b64:
+                return True
+        elif status == 404:
+            sha = None
+        else:
+            log.warning("GitHub GET %s → %s; publication stopped", rel_path, status)
+            return False
+
+        payload = {"message": commit_msg or f"admin: update {rel_path}",
+                   "content": content_b64, "branch": branch}
+        if sha:
+            payload["sha"] = sha
+        status, _ = call("PUT", path, json.dumps(payload).encode())
         log.info("GitHub push %s → %s", rel_path, status)
         return status in (200, 201)
-    except Exception as e:
-        log.warning("GitHub PUT failed: %s", e)
+    except Exception as exc:
+        log.warning("GitHub publication failed for %s: %s", rel_path, type(exc).__name__)
         return False
+
 
 def _admin_password():
     value = os.environ.get("ADMIN_PASSWORD", "")
@@ -158,6 +171,8 @@ def admin_required(f):
         if not _admin_password():
             return jsonify({'ok': False, 'error': 'ADMIN_PASSWORD не настроен в Railway (не менее 4 символов)'}), 503
         if not session.get('admin_logged_in'):
+            if request.path.startswith('/admin/api/'):
+                return jsonify({'ok': False, 'error': 'Требуется авторизация'}), 401
             return redirect('/admin/login')
         return f(*args, **kwargs)
     return decorated
@@ -257,7 +272,10 @@ def admin_save():
         cfg['service_images'] = data['service_images']
     save_config(cfg)
     ok = push_to_github(CONFIG_FILE, "admin: update config")
-    return jsonify({'ok': True, 'pushed': ok})
+    if not ok:
+        return jsonify({'ok': False, 'pushed': False, 'saved_locally': True,
+                        'error': 'Сохранено только на сервере. GitHub не принял изменения.'}), 503
+    return jsonify({'ok': True, 'pushed': True})
 
 @app.route('/admin/api/upload', methods=['POST'])
 @admin_required
@@ -268,19 +286,21 @@ def admin_upload():
         return jsonify({'ok': False, 'error': 'no file'}), 400
 
     # Validate type
-    allowed = {'image/jpeg', 'image/png', 'image/webp', 'image/gif'}
+    allowed = {'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif'}
     if file.content_type not in allowed:
         return jsonify({'ok': False, 'error': 'Только JPG / PNG / WebP'}), 400
 
     # Generate safe filename
     import uuid
-    ext = file.filename.rsplit('.', 1)[-1].lower() if '.' in file.filename else 'jpg'
+    ext = allowed[file.content_type]
     filename = f"upload_{uuid.uuid4().hex[:8]}.{ext}"
     dest = os.path.join(BASE_DIR, filename)
     file.save(dest)
 
     # Push to GitHub
-    push_to_github(dest, f"admin: upload image {filename}")
+    if not push_to_github(dest, f"admin: upload image {filename}"):
+        os.unlink(dest)
+        return jsonify({'ok': False, 'error': 'GitHub не принял изображение. Повторите после восстановления доступа.'}), 503
 
     return jsonify({'ok': True, 'url': f'/{filename}', 'filename': filename})
 
@@ -494,18 +514,27 @@ def _services_signature(services):
                   for s in services if s.get('name'))
 
 
+_prices_sync_lock = threading.Lock()
+_prices_publish_pending = False
+
 def _persist_yclients_services(services, commit_message):
-    cfg = load_config()
-    if _services_signature(cfg.get('services_prices', {}).get('services', [])) == _services_signature(services):
-        log.info("YClients: unchanged (%d services), no commit or redeploy", len(services))
-        return False
-    cfg['services_prices'] = {
-        "last_sync": time.strftime("%Y-%m-%d %H:%M"),
-        "services": services,
-    }
-    save_config(cfg)
-    push_to_github(CONFIG_FILE, commit_message)
-    return True
+    global _prices_publish_pending
+    with _prices_sync_lock:
+        cfg = load_config()
+        changed = _services_signature(cfg.get('services_prices', {}).get('services', [])) != _services_signature(services)
+        if changed:
+            cfg['services_prices'] = {
+                "last_sync": time.strftime("%Y-%m-%d %H:%M"),
+                "services": services,
+            }
+            save_config(cfg)
+        if changed or _prices_publish_pending:
+            _prices_publish_pending = not push_to_github(CONFIG_FILE, commit_message)
+        else:
+            log.info("YClients: unchanged (%d services), no commit or redeploy", len(services))
+        if _prices_publish_pending:
+            log.warning("YClients: publication pending; retry on next sync")
+        return changed, _prices_publish_pending
 
 
 @app.route('/admin/api/sync-yclients', methods=['POST'])
@@ -524,8 +553,9 @@ def admin_sync_yclients():
                 )
             })
 
-        changed = _persist_yclients_services(services, "auto: sync yclients prices")
-        return jsonify({'ok': True, 'services': services, 'count': len(services), 'changed': changed})
+        changed, pending = _persist_yclients_services(services, "auto: sync yclients prices")
+        return jsonify({'ok': True, 'services': services, 'count': len(services),
+                        'changed': changed, 'publish_pending': pending})
     except Exception as e:
         log.error("YClients sync error: %s", e)
         return jsonify({'ok': False, 'error': str(e)})
@@ -543,6 +573,8 @@ def admin_save_prices():
     # Validate and clean
     clean = []
     for s in services:
+        if not isinstance(s, dict):
+            continue
         name = str(s.get('name', '')).strip()
         try:
             price = int(s.get('price', 0))
@@ -554,8 +586,10 @@ def admin_save_prices():
     if not clean:
         return jsonify({'ok': False, 'error': 'Нет данных для сохранения'}), 400
 
-    changed = _persist_yclients_services(clean, "admin: manual price list update")
-    return jsonify({'ok': True, 'count': len(clean), 'changed': changed})
+    changed, pending = _persist_yclients_services(clean, "admin: manual price list update")
+    return jsonify({'ok': not pending, 'count': len(clean), 'changed': changed,
+                    'publish_pending': pending,
+                    'error': 'GitHub не принял изменения' if pending else None}), 503 if pending else 200
 
 
 # ── Background updaters ───────────────────────────────────────────────────────
@@ -579,6 +613,7 @@ def _sync_reviews():
                 log.warning("Yandex data changed locally, but GitHub push failed; retry next sync")
         else:
             res["pushed"] = False
+        res["publish_pending"] = _reviews_publish_pending
         return res
 
 
@@ -640,8 +675,8 @@ def _yclients_loop():
         try:
             services = _fetch_yclients_services()
             if services:
-                changed = _persist_yclients_services(services, "auto: sync yclients prices+services")
-                log.info("YClients auto-sync: %d services checked, changed=%s", len(services), changed)
+                changed, pending = _persist_yclients_services(services, "auto: sync yclients prices+services")
+                log.info("YClients auto-sync: %d services checked, changed=%s, publish_pending=%s", len(services), changed, pending)
             else:
                 log.warning("YClients auto-sync: no services found")
         except Exception as e:
