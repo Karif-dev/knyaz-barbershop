@@ -14,6 +14,7 @@ import fcntl
 import tempfile
 from urllib.parse import quote
 from io import BytesIO
+from copy import deepcopy
 
 from flask import Flask, send_from_directory, request, jsonify, session, redirect, url_for, abort
 
@@ -34,13 +35,21 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", S
 
 # ── Config helpers ───────────────────────────────────────────────────────────
 
+_config_cache_lock=threading.RLock()
+_config_cache=(None,None)
+
 def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            cfg = json.load(f)
-        # Ignore legacy values even on a container running an old snapshot.
-        cfg.pop("admin_password", None)
-        return cfg
+    global _config_cache
+    with _config_cache_lock:
+        try:stat=os.stat(CONFIG_FILE)
+        except FileNotFoundError:stat=None
+        if stat is not None:
+            key=(CONFIG_FILE,stat.st_ino,stat.st_mtime_ns,stat.st_size)
+            if _config_cache[0]!=key:
+                with open(CONFIG_FILE,'r',encoding='utf-8') as stream:cfg=json.load(stream)
+                cfg.pop("admin_password",None)
+                _config_cache=(key,cfg)
+            return deepcopy(_config_cache[1])
     return {
         "gallery": [],
         "team": [],
@@ -183,6 +192,10 @@ def admin_required(f):
 def index():
     return send_from_directory(BASE_DIR, 'index.html')
 
+@app.route('/health')
+def health():
+    return jsonify(status='ok')
+
 @app.route('/api/config')
 def api_config():
     cfg = load_config()
@@ -262,16 +275,14 @@ def admin_save():
     if data.get('new_password'):
         return jsonify({'ok': False, 'error': 'Пароль теперь меняется через ADMIN_PASSWORD в Railway, не через GitHub'}), 400
 
-    cfg = load_config()
-
-    if 'gallery' in data:
-        cfg['gallery'] = data['gallery']
-    if 'team' in data:
-        cfg['team'] = data['team']
-    if 'service_images' in data:
-        cfg['service_images'] = data['service_images']
-    save_config(cfg)
-    ok = push_to_github(CONFIG_FILE, "admin: update config")
+    # Serialize read-modify-publish with price sync so neither can overwrite
+    # a concurrently edited gallery, master list or price list.
+    with _prices_sync_lock:
+        cfg=load_config()
+        for key in ('gallery','team','service_images'):
+            if key in data:cfg[key]=data[key]
+        save_config(cfg)
+        ok=push_to_github(CONFIG_FILE,"admin: update config")
     if not ok:
         return jsonify({'ok': False, 'pushed': False, 'saved_locally': True,
                         'error': 'Сохранено только на сервере. GitHub не принял изменения.'}), 503
@@ -304,7 +315,7 @@ def admin_upload():
 
     return jsonify({'ok': True, 'url': f'/{filename}', 'filename': filename})
 
-def _fetch_yclients_services():
+def _fetch_yclients_services_local():
     """
     Fetch services + prices from the YClients booking SPA.
     Primary: Playwright headless Chromium renders JS and intercepts API responses.
@@ -433,34 +444,36 @@ def _fetch_yclients_services():
                 '--no-sandbox', '--disable-dev-shm-usage',
                 '--disable-blink-features=AutomationControlled',
             ])
-            context = browser.new_context(user_agent=ua, locale='ru-RU')
-            page = context.new_page()
+            try:
+                context = browser.new_context(user_agent=ua, locale='ru-RU')
+                page = context.new_page()
 
-            # Intercept API JSON responses (fastest path — catches data before DOM render)
-            captured = []
-            def on_response(resp):
-                try:
-                    if resp.status == 200 and 'yclients' in resp.url:
-                        ct = resp.headers.get('content-type', '')
-                        url = resp.url
-                        # Only parse responses likely to contain service data
-                        if 'json' in ct and any(k in url for k in (
-                            'service', 'book', 'price', 'staff', 'category'
-                        )):
-                            svcs = _parse_content(resp.text())
-                            if svcs:
-                                captured.extend(svcs)
-                except Exception:
-                    pass
-            page.on('response', on_response)
+                # Intercept API JSON responses (fastest path — catches data before DOM render)
+                captured = []
+                def on_response(resp):
+                    try:
+                        if resp.status == 200 and 'yclients' in resp.url:
+                            ct = resp.headers.get('content-type', '')
+                            url = resp.url
+                            # Only parse responses likely to contain service data
+                            if 'json' in ct and any(k in url for k in (
+                                'service', 'book', 'price', 'staff', 'category'
+                            )):
+                                svcs = _parse_content(resp.text())
+                                if svcs:
+                                    captured.extend(svcs)
+                    except Exception:
+                        pass
+                page.on('response', on_response)
 
-            page.goto(TARGET_URL, wait_until='networkidle', timeout=60000)
-            page.wait_for_timeout(3000)  # extra wait for Vue render
+                page.goto(TARGET_URL, wait_until='networkidle', timeout=60000)
+                page.wait_for_timeout(3000)  # extra wait for Vue render
 
-            if not captured:
-                captured = _parse_content(page.content())
+                if not captured:
+                    captured = _parse_content(page.content())
 
-            browser.close()
+            finally:
+                browser.close()
 
         if captured:
             log.info("YClients Playwright: got %d services", len(captured))
@@ -506,6 +519,11 @@ def _fetch_yclients_services():
 
     log.warning("YClients: all strategies exhausted — no services found")
     return []
+
+
+def _fetch_yclients_services():
+    from isolated_fetch import run_fetch
+    return run_fetch('yclients')
 
 
 def _services_signature(services):
@@ -704,6 +722,22 @@ def _start_background_updaters():
     threading.Thread(target=_reviews_loop, daemon=True, name="reviews-updater").start()
 
 _start_background_updaters()
+
+def _memory_diagnostics():
+    while True:
+        try:
+            fields={}
+            for name in ('status','smaps_rollup'):
+                with open('/proc/self/'+name) as stream:
+                    for line in stream:
+                        key,_,value=line.partition(':')
+                        if key in ('VmRSS','VmHWM','RssAnon','RssFile','Threads','Pss'):
+                            fields[key]=value.strip().split()[0]
+            log.info('KNYAZ_MEMORY pid=%s %s',os.getpid(),' '.join(f'{k}={v}' for k,v in sorted(fields.items())))
+        except OSError:pass
+        time.sleep(120)
+if os.environ.get('DISABLE_BACKGROUND_SYNC')!='1':
+    threading.Thread(target=_memory_diagnostics,daemon=True,name='knyaz-memory').start()
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 

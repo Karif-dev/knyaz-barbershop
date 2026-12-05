@@ -16,6 +16,7 @@ import ssl
 import logging
 import html as htmllib
 import urllib.request
+import tempfile
 from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ _REVIEWS_JS = """
 """
 
 
-def fetch_playwright(url):
+def _fetch_playwright_local(url):
     """One scheduled visit; expand truncated reviews without bypassing SmartCaptcha."""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
@@ -139,6 +140,14 @@ def fetch_playwright(url):
             return html, reviews, plain_text
         finally:
             browser.close()
+
+
+def fetch_playwright(url):
+    # All callers use the configured public organisation, not arbitrary URLs.
+    if url!=ORG_URLS[0]:
+        raise ValueError('Unexpected review source')
+    from isolated_fetch import run_fetch
+    return run_fetch('reviews')
 
 
 def fetch_urllib(url):
@@ -422,8 +431,12 @@ def sync():
     new_content = update_reviews_block(new_content, reviews)
     changed = new_content != content
     if changed:
-        with open(HTML_FILE, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        fd,tmp=tempfile.mkstemp(dir=os.path.dirname(HTML_FILE),prefix='.reviews-',suffix='.tmp')
+        try:
+            with os.fdopen(fd,"w",encoding="utf-8") as stream:stream.write(new_content)
+            os.replace(tmp,HTML_FILE)
+        finally:
+            if os.path.exists(tmp):os.unlink(tmp)
     return {"ok": True, "changed": changed, "rating": rating,
             "review_count": review_count, "rating_count": rating_count,
             "texts_scraped": len(raw_reviews), "texts_used": len(reviews)}

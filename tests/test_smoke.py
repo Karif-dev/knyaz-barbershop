@@ -71,6 +71,30 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(conn.request.call_count, 1)
         self.assertEqual(conn.request.call_args.args[0], "GET")
 
+    def test_config_cache_refresh_and_isolation(self):
+        first=site.load_config()
+        first['gallery'].append('not persisted')
+        self.assertEqual(site.load_config()['gallery'],[])
+        site.save_config({'gallery':['new'],'team':[]})
+        self.assertEqual(site.load_config()['gallery'],['new'])
+
+    def test_manual_sync_uses_isolated_fetcher(self):
+        self.login()
+        with patch('isolated_fetch.run_fetch',return_value=[{'name':'Стрижка','price':1500}]) as fetch, patch.object(site,'push_to_github',return_value=True):
+            result=self.client.post('/admin/api/sync-yclients')
+            self.assertTrue(result.json['ok'])
+            self.assertEqual(result.json['count'],1)
+            fetch.assert_called_once_with('yclients')
+
+    def test_review_fetch_uses_isolated_fetcher(self):
+        import update_reviews
+        with patch('isolated_fetch.run_fetch',return_value=['html',[],'text']) as fetch:
+            self.assertEqual(update_reviews.fetch_playwright(update_reviews.ORG_URLS[0]),['html',[],'text'])
+            fetch.assert_called_once_with('reviews')
+
+    def test_health(self):
+        self.assertEqual(self.client.get('/health').json,{'status':'ok'})
+
     def test_config_password_not_saved(self):
         site.save_config({"admin_password": "not-public", "gallery": []})
         self.assertNotIn("admin_password", json.loads(Path(self.path).read_text()))

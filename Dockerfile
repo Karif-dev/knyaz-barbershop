@@ -19,8 +19,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY . .
 
 # Block deployments when application smoke tests fail.
-RUN DISABLE_BACKGROUND_SYNC=1 python -m compileall -q app.py update_reviews.py tests \
-    && DISABLE_BACKGROUND_SYNC=1 python -m unittest discover -s tests -v
+RUN DISABLE_BACKGROUND_SYNC=1 python -m compileall -q app.py update_reviews.py isolated_fetch.py tests \
+    && DISABLE_BACKGROUND_SYNC=1 python -m unittest discover -s tests -v \
+    && DISABLE_BACKGROUND_SYNC=1 python -c "from isolated_fetch import run_fetch; assert run_fetch('probe') == {'title':'knyaz-test','text':'OK'}; print('KNYAZ_BROWSER_PROBE PASS')"
 
 # One worker owns the daily sync scheduler; threaded requests keep admin responsive.
-CMD gunicorn app:app --bind 0.0.0.0:${PORT:-8000} --workers 1 --worker-class gthread --threads 2 --timeout 120
+CMD gunicorn app:app --bind 0.0.0.0:${PORT:-8000} --workers 1 --worker-class gthread --threads 2 --timeout 300
