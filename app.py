@@ -447,6 +447,15 @@ def _fetch_yclients_services_local():
             try:
                 context = browser.new_context(user_agent=ua, locale='ru-RU')
                 page = context.new_page()
+                # This acquisition reads service names/prices, not visual assets.
+                # Leave documents, scripts, styles and API requests untouched.
+                def skip_visual_assets(route):
+                    if route.request.resource_type in ('image', 'media', 'font'):
+                        route.abort()
+                    else:
+                        route.continue_()
+                if os.environ.get('KNYAZ_YCLIENTS_FULL_ASSETS') != '1':
+                    page.route('**/*', skip_visual_assets)
 
                 # Intercept API JSON responses (fastest path — catches data before DOM render)
                 captured = []
@@ -724,6 +733,9 @@ def _start_background_updaters():
 _start_background_updaters()
 
 def _memory_diagnostics():
+    """Low-frequency container accounting, not just the Python worker RSS."""
+    from pathlib import Path
+    time.sleep(30)
     while True:
         try:
             fields={}
@@ -733,9 +745,35 @@ def _memory_diagnostics():
                         key,_,value=line.partition(':')
                         if key in ('VmRSS','VmHWM','RssAnon','RssFile','Threads','Pss'):
                             fields[key]=value.strip().split()[0]
+            cgroup=Path('/sys/fs/cgroup')
+            # cgroup v2 counters (bytes); older v1 is optional.
+            if (cgroup/'memory.current').is_file():
+                fields['cgroup_bytes']=(cgroup/'memory.current').read_text().strip()
+                for line in (cgroup/'memory.stat').read_text().splitlines():
+                    key,value=line.split()
+                    if key in ('anon','file','inactive_file','active_file','kernel','slab','shmem'):
+                        fields['cg_'+key+'_bytes']=value
+            elif (cgroup/'memory/memory.usage_in_bytes').is_file():
+                fields['cgroup_bytes']=(cgroup/'memory/memory.usage_in_bytes').read_text().strip()
+                for line in (cgroup/'memory/memory.stat').read_text().splitlines():
+                    key,value=line.split()
+                    if key in ('total_rss','total_cache','total_inactive_file','total_shmem'):
+                        fields['cg_'+key+'_bytes']=value
+            totals={}
+            for entry in Path('/proc').iterdir():
+                if not entry.name.isdigit():continue
+                try:
+                    status=dict(line.split(':',1) for line in (entry/'status').read_text().splitlines() if ':' in line)
+                    name=status.get('Name','unknown').strip()
+                    rss=int(status.get('VmRSS','0').split()[0])
+                    if rss:
+                        totals[name]=totals.get(name,0)+rss
+                except (OSError,ValueError,IndexError):continue
+            # Only executable names and aggregate RSS, never arguments or secrets.
+            fields['top_rss_kib']=','.join(name+':'+str(rss) for name,rss in sorted(totals.items(),key=lambda item:item[1],reverse=True)[:8])
             log.info('KNYAZ_MEMORY pid=%s %s',os.getpid(),' '.join(f'{k}={v}' for k,v in sorted(fields.items())))
-        except OSError:pass
-        time.sleep(120)
+        except (OSError,ValueError,IndexError):pass
+        time.sleep(21600)
 if os.environ.get('DISABLE_BACKGROUND_SYNC')!='1':
     threading.Thread(target=_memory_diagnostics,daemon=True,name='knyaz-memory').start()
 
