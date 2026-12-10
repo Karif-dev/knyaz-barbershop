@@ -17,6 +17,39 @@ log=logging.getLogger(__name__)
 MAX_RESULT=32*1024*1024
 TIMEOUTS={'yclients':180,'reviews':210,'probe':45}
 
+def _release_browser_file_cache():
+    """Best-effort reclaim of cold Playwright executable pages after a job.
+
+    This is an advisory Linux file-cache hint, not deletion and not a global
+    cache flush. Profiles and application data are never traversed.
+    """
+    if sys.platform != 'linux' or not hasattr(os, 'posix_fadvise'):
+        return
+    configured = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+    if configured == '0':
+        return
+    root = Path(configured) if configured else Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'ms-playwright'
+    if not root.is_dir():
+        return
+    for install in root.iterdir():
+        if not install.name.startswith(('chromium-', 'chromium_headless_shell-', 'ffmpeg-')) or install.is_symlink():
+            continue
+        try:
+            for path in install.rglob('*'):
+                try:
+                    if path.is_symlink() or not path.is_file() or path.stat().st_size < 1024*1024:
+                        continue
+                    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+
 def run_fetch(kind):
     if kind not in TIMEOUTS:raise ValueError('Unknown acquisition')
     # One browser per container, including concurrent manual and scheduled jobs.
@@ -52,6 +85,8 @@ def run_fetch(kind):
                 try:os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
                 if proc.poll() is None:proc.wait(timeout=10)
+                try:_release_browser_file_cache()
+                except OSError:pass
                 log.info('KNYAZ_FETCH kind=%s pid=%s exit=%s duration=%.2fs',kind,proc.pid,proc.returncode,time.monotonic()-started)
 
 def _main(kind,path):
