@@ -17,37 +17,64 @@ log=logging.getLogger(__name__)
 MAX_RESULT=32*1024*1024
 TIMEOUTS={'yclients':180,'reviews':210,'probe':45}
 
-def _release_browser_file_cache():
-    """Best-effort reclaim of cold Playwright executable pages after a job.
+def _driver_directory():
+    # Locate only Playwright's private runtime, without importing the browser
+    # package in the long-lived web worker or touching a system Node executable.
+    from importlib.util import find_spec
+    spec = find_spec('playwright')
+    if spec and spec.origin:
+        return Path(spec.origin).parent / 'driver'
 
-    This is an advisory Linux file-cache hint, not deletion and not a global
-    cache flush. Profiles and application data are never traversed.
-    """
-    if sys.platform != 'linux' or not hasattr(os, 'posix_fadvise'):
-        return
+
+def _browser_cache_paths():
+    driver = _driver_directory()
+    if driver and not driver.is_symlink():
+        if not os.environ.get('PLAYWRIGHT_NODEJS_PATH'):
+            yield driver / 'node'
+        # Playwright loads its JS bundles even when the browser is elsewhere.
+        library = driver / 'package' / 'lib'
+        if not (driver / 'package').is_symlink() and not library.is_symlink():
+            yield from library.glob('*Bundle.js')
+
     configured = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
     if configured == '0':
-        return
-    root = Path(configured) if configured else Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'ms-playwright'
-    if not root.is_dir():
+        if not driver:
+            return
+        root = driver / 'package' / '.local-browsers'
+    else:
+        root = Path(configured) if configured else Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'ms-playwright'
+    if root.is_symlink() or not root.is_dir():
         return
     for install in root.iterdir():
-        if not install.name.startswith(('chromium-', 'chromium_headless_shell-', 'ffmpeg-')) or install.is_symlink():
+        if install.is_symlink() or not install.name.startswith(('chromium-', 'chromium_headless_shell-', 'ffmpeg-')):
             continue
         try:
-            for path in install.rglob('*'):
-                try:
-                    if path.is_symlink() or not path.is_file() or path.stat().st_size < 1024*1024:
-                        continue
-                    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-                    try:
-                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    continue
+            yield from install.rglob('*')
         except OSError:
             continue
+
+
+def _release_browser_file_cache():
+    """Hint only after the isolated child has exited, while still locked."""
+    if sys.platform != 'linux' or not hasattr(os, 'posix_fadvise') or not hasattr(os, 'POSIX_FADV_DONTNEED'):
+        return
+    count = 0
+    try:
+        for path in _browser_cache_paths():
+            try:
+                if path.is_symlink() or not path.is_file() or path.stat().st_size < 256 * 1024:
+                    continue
+                fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    count += 1
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
+    except (OSError, ImportError, ValueError):
+        pass  # Cache advice must never change the outcome of a sync.
+    log.info('KNYAZ_CACHE advised_files=%s', count)
 
 
 def run_fetch(kind):
