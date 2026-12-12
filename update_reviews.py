@@ -83,19 +83,33 @@ _REVIEWS_JS = """
 """
 
 
+def _review_request(route):
+    # Keep the DOM, styles, scripts and review APIs. Decoding the map's
+    # satellite tiles, photos and videos is unnecessary for text extraction.
+    if route.request.resource_type in ('image', 'media', 'font'):
+        route.abort()
+    else:
+        route.continue_()
+
+
 def _fetch_playwright_local(url):
     """One scheduled visit; expand truncated reviews without bypassing SmartCaptcha."""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, args=[
-            "--no-sandbox", "--disable-dev-shm-usage",
-        ])
+        lean = os.environ.get("KNYAZ_REVIEWS_FULL_ASSETS") != "1"
+        args = ["--no-sandbox", "--disable-dev-shm-usage"]
+        if lean:
+            # No interactive map is displayed by this background task.
+            args.append("--disable-3d-apis")
+        browser = pw.chromium.launch(headless=True, args=args)
         try:
             ctx = browser.new_context(
                 user_agent=UA, locale="ru-RU",
                 viewport={"width": 1366, "height": 900},
             )
             page = ctx.new_page()
+            if lean:
+                page.route("**/*", _review_request)
             page.goto(url.rstrip("/") + "/reviews/", wait_until="domcontentloaded", timeout=45000)
             page.wait_for_timeout(2500)
             if _looks_like_captcha(page.content(), page.url):
@@ -392,7 +406,7 @@ def update_html(content, rating, review_count, rating_count=None):
 
 # ── Main entry ───────────────────────────────────────────────────────────────
 
-def sync():
+def sync(*, dry_run=False):
     """One best-effort attempt; keep last saved reviews when Yandex blocks automation."""
     # The public reviews page is the only source for these metrics.
     url = ORG_URLS[0]
@@ -430,7 +444,7 @@ def sync():
     new_content, _ = update_html(content, rating, review_count, rating_count)
     new_content = update_reviews_block(new_content, reviews)
     changed = new_content != content
-    if changed:
+    if changed and not dry_run:
         fd,tmp=tempfile.mkstemp(dir=os.path.dirname(HTML_FILE),prefix='.reviews-',suffix='.tmp')
         try:
             with os.fdopen(fd,"w",encoding="utf-8") as stream:stream.write(new_content)

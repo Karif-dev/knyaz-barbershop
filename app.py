@@ -706,15 +706,21 @@ def _verify_scheduled_sync(check):
         return
     log.info('KNYAZ_CHECK begin memory=%s', memory())
     try:
-        log.info('KNYAZ_CHECK prices ok=%s', _sync_prices_once())
+        services = _fetch_yclients_services()
+        old = load_config().get('services_prices', {}).get('services', [])
+        log.info('KNYAZ_CHECK prices ok=%s count=%d changed=%s dry_run=True', bool(services),
+                 len(services), _services_signature(services) != _services_signature(old))
     except Exception as exc:
         log.warning('KNYAZ_CHECK prices failed=%s', type(exc).__name__)
     log.info('KNYAZ_CHECK after_prices memory=%s', memory())
     try:
-        result = _sync_reviews()
-        log.info('KNYAZ_CHECK reviews ok=%s count=%s cards=%s changed=%s pending=%s',
-                 result.get('ok'), result.get('review_count'), result.get('texts_used'),
-                 result.get('changed'), result.get('publish_pending'))
+        # Compare the rendered HTML without publishing a diagnostic run.
+        import update_reviews
+        with _reviews_sync_lock:
+            result = update_reviews.sync(dry_run=True)
+        log.info('KNYAZ_CHECK reviews ok=%s count=%s scraped=%s cards=%s changed=%s dry_run=True',
+                 result.get('ok'), result.get('review_count'), result.get('texts_scraped'),
+                 result.get('texts_used'), result.get('changed'))
     except Exception as exc:
         log.warning('KNYAZ_CHECK reviews failed=%s', type(exc).__name__)
     log.info('KNYAZ_CHECK end memory=%s', memory())
