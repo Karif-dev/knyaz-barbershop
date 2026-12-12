@@ -677,6 +677,49 @@ def _reviews_loop():
             log.warning("Yandex review refresh crashed: %s", type(exc).__name__)
 
 
+def _sync_prices_once():
+    services = _fetch_yclients_services()
+    if not services:
+        log.warning("YClients auto-sync: no services found")
+        return False
+    changed, pending = _persist_yclients_services(services, "auto: sync yclients prices+services")
+    log.info("YClients auto-sync: %d services checked, changed=%s, publish_pending=%s", len(services), changed, pending)
+    return not pending
+
+
+def _verify_scheduled_sync(check):
+    """Run the same two jobs in order, once, after the web worker is available."""
+    from sync_check import requested_check, memory
+    time.sleep(30)
+    if requested_check() != check:
+        return
+    # The scheduler already holds the host lock. Also prevent a worker recycle
+    # within this deployment from starting an identical check twice.
+    marker = os.path.join(tempfile.gettempdir(), 'knyaz-sync-check-' + check)
+    try:
+        with open(marker, 'x'):
+            pass
+    except FileExistsError:
+        return
+    except OSError:
+        log.warning('KNYAZ_CHECK unavailable: marker')
+        return
+    log.info('KNYAZ_CHECK begin memory=%s', memory())
+    try:
+        log.info('KNYAZ_CHECK prices ok=%s', _sync_prices_once())
+    except Exception as exc:
+        log.warning('KNYAZ_CHECK prices failed=%s', type(exc).__name__)
+    log.info('KNYAZ_CHECK after_prices memory=%s', memory())
+    try:
+        result = _sync_reviews()
+        log.info('KNYAZ_CHECK reviews ok=%s count=%s cards=%s changed=%s pending=%s',
+                 result.get('ok'), result.get('review_count'), result.get('texts_used'),
+                 result.get('changed'), result.get('publish_pending'))
+    except Exception as exc:
+        log.warning('KNYAZ_CHECK reviews failed=%s', type(exc).__name__)
+    log.info('KNYAZ_CHECK end memory=%s', memory())
+
+
 def _yclients_loop():
     """Auto-sync YClients services + prices once a day in 00:00–01:00 MSK window."""
     import datetime, random
@@ -700,12 +743,7 @@ def _yclients_loop():
             time.sleep(wait)
 
         try:
-            services = _fetch_yclients_services()
-            if services:
-                changed, pending = _persist_yclients_services(services, "auto: sync yclients prices+services")
-                log.info("YClients auto-sync: %d services checked, changed=%s, publish_pending=%s", len(services), changed, pending)
-            else:
-                log.warning("YClients auto-sync: no services found")
+            _sync_prices_once()
         except Exception as e:
             log.warning("YClients auto-sync failed: %s", e)
 
@@ -729,6 +767,10 @@ def _start_background_updaters():
     _background_lock_fd = fd  # keep lock for the lifetime of this worker
     threading.Thread(target=_yclients_loop, daemon=True, name="yclients-sync").start()
     threading.Thread(target=_reviews_loop, daemon=True, name="reviews-updater").start()
+    from sync_check import requested_check
+    check = requested_check()
+    if check:
+        threading.Thread(target=_verify_scheduled_sync, args=(check,), daemon=True, name="knyaz-sync-check").start()
 
 _start_background_updaters()
 
