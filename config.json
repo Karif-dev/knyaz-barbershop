@@ -24,11 +24,11 @@
     "svc5": "/upload_ac739c40.jpg"
   },
   "services_prices": {
-    "last_sync": "2026-10-07 22:00",
+    "last_sync": "2026-12-30 21:50",
     "services": [
       {
         "name": "Мужская стрижка",
-        "price": 1500
+        "price": 2300
       },
       {
         "name": "Стрижка под машинку",
